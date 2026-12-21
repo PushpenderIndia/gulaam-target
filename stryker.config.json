@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "testRunner": "vitest",
+  "coverageAnalysis": "perTest",
+  "reporters": [
+    "json",
+    "clear-text"
+  ],
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "ignorePatterns": [
+    "dist",
+    "coverage",
+    "reports"
+  ],
+  "concurrency": 4,
+  "timeoutMS": 10000,
+  "plugins": [
+    "@stryker-mutator/vitest-runner"
+  ]
+}

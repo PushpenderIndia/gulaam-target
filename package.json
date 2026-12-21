@@ -63,6 +63,8 @@
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "0.99.0",
+    "@stryker-mutator/core": "^10.2.0",
+    "@stryker-mutator/vitest-runner": "^10.2.0",
     "@types/node": "^26.5.0",
     "@types/ws": "^8.18.2",
     "@vitest/coverage-v8": "^4.1.0",
