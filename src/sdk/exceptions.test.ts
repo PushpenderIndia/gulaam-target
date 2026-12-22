@@ -372,6 +372,59 @@ describe("stampIdempotencyKey", () => {
     expect(reason.idempotencyKey).toBeNull();
   });
 
+  it("does not treat a throwable whose key getter throws as shared, and leaves it untouched", () => {
+    // A throwing getter cannot be classified, so it is not "shared"; the write
+    // then bails on the same getter and the original error travels on as-is.
+    const err = new Error("boom") as Error & Record<string, unknown>;
+    Object.defineProperty(err, "idempotencyKey", {
+      get() {
+        throw new TypeError("hostile getter");
+      },
+      configurable: true,
+    });
+
+    let returned: unknown;
+    expect(() => {
+      returned = stampIdempotencyKey(err, "k-throwing-getter");
+    }).not.toThrow();
+
+    expect(returned).toBe(err); // stamped in place, never replaced by a stand-in
+    expect(Object.hasOwn(err, "requestId")).toBe(false);
+    expect(Object.hasOwn(err, "retryAfter")).toBe(false);
+    expect(err.message).toBe("boom");
+  });
+
+  it("still stands in for a shared abort reason whose stack getter throws", () => {
+    // `replicate` reads `stack` out as a string to pin it on the stand-in; if
+    // that read throws, the stand-in is built without one rather than failing.
+    const reason = new TypeError("aborted");
+    Object.defineProperty(reason, "stack", {
+      get() {
+        throw new Error("hostile stack");
+      },
+      configurable: true,
+    });
+    const controller = new AbortController();
+    controller.abort(reason);
+
+    let standIn: (TypeError & Record<string, unknown>) | undefined;
+    expect(() => {
+      standIn = stampIdempotencyKey(reason, "k-stack", {
+        callerSignal: controller.signal,
+      }) as TypeError & Record<string, unknown>;
+    }).not.toThrow();
+
+    expect(standIn).not.toBe(reason);
+    expect(standIn).toBeInstanceOf(TypeError);
+    expect(standIn?.message).toBe("aborted");
+    expect(standIn?.idempotencyKey).toBe("k-stack");
+    expect(standIn?.requestId).toBeNull();
+    expect(standIn?.retryAfter).toBeNull();
+    // No stack was pinned, and the caller's own reason is left unstamped.
+    expect(Object.hasOwn(standIn as object, "stack")).toBe(false);
+    expect(Object.hasOwn(reason, "idempotencyKey")).toBe(false);
+  });
+
   it("passes a throwable whose key cannot be written through, rather than raising", () => {
     // `Object.isExtensible` passing does not make the write safe: a getter-only
     // accessor reading `undefined` slips past the value guard and then throws
