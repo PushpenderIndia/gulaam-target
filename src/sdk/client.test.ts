@@ -10,6 +10,7 @@ import {
   IdempotencyKeyReuse,
   InvalidWorkflow,
   JobFailed,
+  MissingCredentials,
   QueueFull,
   WorkflowFormatUi,
 } from "./exceptions.js";
@@ -624,5 +625,129 @@ describe("Comfy", () => {
     const job = await client.run(wf);
     const bytes = await job.getOutputs("13")[0].toBytes({ range: [0, 3] });
     expect(Buffer.from(bytes).toString()).toBe("abcd");
+  });
+
+  it("run() with a timeoutMs returns the job once it succeeds within the deadline", async () => {
+    server.state.pollsToSucceed = 1;
+    const job = await client.run(client.workflows.fromJson({ "1": {} }), { timeoutMs: 5_000 });
+    expect(job.status).toBe("succeeded");
+    expect(job.getOutputs("13")).toHaveLength(1);
+  });
+
+  it("run() with a timeoutMs throws JobFailed naming the job and its status when it ends failed", async () => {
+    server.state.terminalStatus = "failed";
+    server.state.jobFailure = {
+      code: "node_execution_error",
+      message: "bad prompt",
+      category: "content_refused",
+    };
+    const thrown = await client
+      .run(client.workflows.fromJson({ "1": {} }), { timeoutMs: 5_000 })
+      .catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(JobFailed);
+    expect((thrown as JobFailed).message).toMatch(/^job \S+ ended failed$/);
+    expect((thrown as JobFailed).failureCategory).toBe("content_refused");
+  });
+
+  it("listJobs() reads a page with no `jobs` key as empty and ends the walk", async () => {
+    server.state.jobListPages = { "": {} as { jobs: unknown[] } };
+    const jobs = [];
+    for await (const job of client.listJobs()) jobs.push(job);
+    expect(jobs).toEqual([]);
+  });
+
+  it("materialize() with no project placement leaves a workflow without asset handles unchanged", async () => {
+    const wf = client.workflows.fromJson({ "1": { class_type: "X", inputs: { a: 1 } } });
+    const graph = await (
+      client as unknown as { materialize(w: typeof wf): Promise<unknown> }
+    ).materialize(wf);
+    expect(graph).toEqual({ "1": { class_type: "X", inputs: { a: 1 } } });
+  });
+});
+
+describe("Comfy base URL normalisation", () => {
+  const KEY = "comfyui-client-test";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** The URL a client's first request is sent to, captured off its `fetch`. */
+  async function requestUrl(options: { apiKey?: string } = { apiKey: KEY }): Promise<string> {
+    let seen = "";
+    const client = new Comfy({
+      ...options,
+      fetch: (input) => {
+        seen = input instanceof Request ? input.url : String(input);
+        return Promise.reject(new Error("captured"));
+      },
+    });
+    await client.jobs.get("j1").catch(() => {});
+    return seen;
+  }
+
+  it("strips a very long run of trailing slashes without altering the path before it", async () => {
+    // A pathological input for a backtracking trailing-slash strip: a huge run
+    // of slashes that is NOT at the end of the string.
+    vi.stubEnv(BASE_URL_ENV_VAR, `http://127.0.0.1:8189/a${"/".repeat(20_000)}b`);
+    const url = await requestUrl();
+    expect(url.startsWith(`http://127.0.0.1:8189/a${"/".repeat(20_000)}b/api/`)).toBe(true);
+  });
+
+  it("strips a very long run of trailing slashes at the end of the base URL", async () => {
+    vi.stubEnv(BASE_URL_ENV_VAR, `http://127.0.0.1:8189/a${"/".repeat(20_000)}`);
+    const url = await requestUrl();
+    expect(url.startsWith("http://127.0.0.1:8189/a/api/")).toBe(true);
+  });
+
+  it("reads Comfy Cloud spelled with trailing slashes and no key as Comfy Cloud, so it throws MissingCredentials", () => {
+    vi.stubEnv(BASE_URL_ENV_VAR, "https://cloud.comfy.org///");
+    vi.stubEnv(CREDENTIALS_ENV_VAR, undefined);
+    expect(() => new Comfy()).toThrow(MissingCredentials);
+  });
+
+  it("reads Comfy Cloud with its default port written out as Comfy Cloud", () => {
+    vi.stubEnv(BASE_URL_ENV_VAR, "https://cloud.comfy.org:443/");
+    vi.stubEnv(CREDENTIALS_ENV_VAR, undefined);
+    expect(() => new Comfy()).toThrow(MissingCredentials);
+  });
+
+  it("keeps a deployment mounted under Comfy Cloud's host keyless, even with trailing slashes", () => {
+    vi.stubEnv(BASE_URL_ENV_VAR, "https://cloud.comfy.org/self-hosted//");
+    vi.stubEnv(CREDENTIALS_ENV_VAR, undefined);
+    expect(() => new Comfy()).not.toThrow();
+  });
+});
+
+describe("Comfy credentials", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("rejects a non-string apiKey with a TypeError naming its type, never its value", () => {
+    vi.stubEnv(CREDENTIALS_ENV_VAR, "comfyui-from-env");
+    const bad = { apiKey: 12345 } as unknown as ConstructorParameters<typeof Comfy>[0];
+    expect(() => new Comfy(bad)).toThrow(TypeError);
+    expect(() => new Comfy(bad)).toThrow(/got number/);
+    expect(() => new Comfy(bad)).not.toThrow(/12345/);
+  });
+
+  it("throws MissingCredentials with the missing_credentials code against Comfy Cloud with no key", () => {
+    vi.stubEnv(BASE_URL_ENV_VAR, undefined);
+    vi.stubEnv(CREDENTIALS_ENV_VAR, undefined);
+    let thrown: unknown;
+    try {
+      new Comfy({ apiKey: "   " });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(MissingCredentials);
+    expect((thrown as MissingCredentials).code).toBe("missing_credentials");
+    expect((thrown as MissingCredentials).message).toContain(CREDENTIALS_ENV_VAR);
+  });
+
+  it("rejects a positional base URL string instead of ignoring it", () => {
+    const ctor = Comfy as unknown as new (url: string) => Comfy;
+    expect(() => new ctor("http://127.0.0.1:8189")).toThrow(/takes no base URL/);
   });
 });
