@@ -9,7 +9,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   attachedDispatcher,
@@ -17,7 +17,13 @@ import {
   rawGlobalDispatcher,
   recordGlobalDispatcher,
 } from "../../test/support/dispatchers.js";
-import { delegateWithLimits, inactivityLimitMs, withInactivityLimits } from "./dispatcher.js";
+import {
+  clampTimerMs,
+  delegateWithLimits,
+  inactivityLimitMs,
+  MAX_TIMER_MS,
+  withInactivityLimits,
+} from "./dispatcher.js";
 import { ComfyLow } from "./transport.js";
 
 /** undici's own default for both limits — the wall this module removes. */
@@ -222,6 +228,111 @@ describe("withInactivityLimits", () => {
         { method: "POST", path: "/run", headersTimeout: 430_000, bodyTimeout: 430_000 },
       ]);
       expect(recorded.calls).toEqual([]);
+    } finally {
+      recorded.restore();
+    }
+  });
+});
+
+describe("clampTimerMs", () => {
+  it("exposes the largest delay setTimeout can honour", () => {
+    expect(MAX_TIMER_MS).toBe(2_147_483_647);
+  });
+
+  it("passes an expressible delay through unchanged", () => {
+    expect(clampTimerMs(1)).toBe(1);
+    expect(clampTimerMs(30_000)).toBe(30_000);
+    expect(clampTimerMs(MAX_TIMER_MS)).toBe(MAX_TIMER_MS);
+  });
+
+  it("floors a zero or negative delay at 0", () => {
+    expect(clampTimerMs(0)).toBe(0);
+    expect(clampTimerMs(-1)).toBe(0);
+    expect(clampTimerMs(Number.NEGATIVE_INFINITY)).toBe(0);
+  });
+
+  it("caps a delay past the timer ceiling instead of letting it wrap to 1 ms", () => {
+    expect(clampTimerMs(MAX_TIMER_MS + 1)).toBe(MAX_TIMER_MS);
+    expect(clampTimerMs(Number.MAX_SAFE_INTEGER)).toBe(MAX_TIMER_MS);
+    expect(clampTimerMs(Number.POSITIVE_INFINITY)).toBe(MAX_TIMER_MS);
+  });
+
+  it("treats NaN as 0", () => {
+    expect(clampTimerMs(Number.NaN)).toBe(0);
+  });
+});
+
+describe("withInactivityLimits without a usable dispatcher", () => {
+  const KEY = Symbol.for("undici.globalDispatcher.1");
+  let original: unknown;
+
+  beforeEach(() => {
+    original = Reflect.get(globalThis, KEY);
+  });
+
+  afterEach(() => {
+    Reflect.set(globalThis, KEY, original);
+    vi.unstubAllGlobals();
+  });
+
+  const unusable: [label: string, value: unknown][] = [
+    ["nothing installed", undefined],
+    ["null", null],
+    ["a primitive", "not a dispatcher"],
+    ["an object without dispatch", {}],
+    ["an object whose dispatch is not a function", { dispatch: "nope" }],
+  ];
+
+  it.each(unusable)("returns init untouched when the process-wide value is %s", (_label, value) => {
+    Reflect.set(globalThis, KEY, value);
+    const init: RequestInit = { method: "GET" };
+
+    const result = withInactivityLimits(init, 60_000);
+
+    expect(result).toBe(init);
+    expect(Reflect.get(result, "dispatcher")).toBeUndefined();
+  });
+
+  it("returns init untouched when fetch is not a function, whatever the symbol holds", () => {
+    const recorded = recordGlobalDispatcher();
+    try {
+      vi.stubGlobal("fetch", undefined);
+      const init: RequestInit = { method: "GET" };
+
+      const result = withInactivityLimits(init, 60_000);
+
+      expect(result).toBe(init);
+      expect(attachedDispatcher(result)).toBeUndefined();
+      expect(recorded.calls).toEqual([]);
+    } finally {
+      recorded.restore();
+    }
+  });
+
+  it("ignores a carried dispatcher that cannot dispatch and uses the process-wide one", () => {
+    const recorded = recordGlobalDispatcher();
+    try {
+      const bogus = { dispatch: "nope" } as unknown as RequestInit["dispatcher"];
+      const init = withInactivityLimits({ dispatcher: bogus }, 10_000);
+
+      expect(attachedDispatcher(init)?.headersTimeout).toBe(40_000);
+      attachedDispatcher(init)?.dispatch({ path: "/x" }, {});
+      expect(recorded.calls).toEqual([{ path: "/x", headersTimeout: 40_000, bodyTimeout: 40_000 }]);
+    } finally {
+      recorded.restore();
+    }
+  });
+
+  it("disables both limits for a null deadline and for one beyond the timer ceiling", () => {
+    const recorded = recordGlobalDispatcher();
+    try {
+      const forNull = attachedDispatcher(withInactivityLimits({}, null));
+      const forHuge = attachedDispatcher(withInactivityLimits({}, Number.MAX_SAFE_INTEGER));
+
+      expect(forNull?.headersTimeout).toBe(0);
+      expect(forNull?.bodyTimeout).toBe(0);
+      expect(forHuge?.headersTimeout).toBe(0);
+      expect(forHuge?.bodyTimeout).toBe(0);
     } finally {
       recorded.restore();
     }
