@@ -264,3 +264,192 @@ describe("eventFromRaw defaults for malformed frames", () => {
     });
   });
 });
+
+describe("eventFromRaw exact shapes and falsy-but-present values", () => {
+  const bindOutput = (data: Record<string, unknown>) => ({ __raw: data }) as unknown as Output;
+
+  it("lifts a progress frame carrying a message, with exactly the documented keys", () => {
+    const event = eventFromRaw(
+      {
+        event: "progress",
+        data: {
+          value: 0.75,
+          message: "sampling",
+          nodes_done: 3,
+          nodes_total: 4,
+          current_node: "11",
+          current_node_class: "KSampler",
+          step: 15,
+          steps: 20,
+          extra: "ignored",
+        },
+      },
+      bindOutput,
+    );
+    expect(event).toStrictEqual({
+      kind: "progress",
+      value: 0.75,
+      message: "sampling",
+      nodesDone: 3,
+      nodesTotal: 4,
+      currentNode: "11",
+      currentNodeClass: "KSampler",
+      step: 15,
+      steps: 20,
+    });
+  });
+
+  it("keeps empty-string and zero progress fields instead of nulling them", () => {
+    const progress = progressFrom({
+      message: "",
+      current_node: "",
+      current_node_class: "",
+      nodes_done: 0,
+      nodes_total: 0,
+    });
+    expect(progress.message).toBe("");
+    expect(progress.currentNode).toBe("");
+    expect(progress.currentNodeClass).toBe("");
+    expect(progress.nodesDone).toBe(0);
+    expect(progress.nodesTotal).toBe(0);
+  });
+
+  it("treats explicitly undefined progress fields as null", () => {
+    const progress = progressFrom({
+      value: undefined,
+      message: undefined,
+      nodes_total: undefined,
+      current_node_class: undefined,
+      step: undefined,
+      steps: undefined,
+    });
+    expect(progress).toStrictEqual({
+      kind: "progress",
+      value: 0,
+      message: null,
+      nodesDone: null,
+      nodesTotal: null,
+      currentNode: null,
+      currentNodeClass: null,
+      step: null,
+      steps: null,
+    });
+  });
+
+  it("maps each progress wire field to its own property", () => {
+    const progress = progressFrom({
+      nodes_done: 1,
+      nodes_total: 2,
+      step: 3,
+      steps: 4,
+      current_node: "five",
+      current_node_class: "six",
+    });
+    expect(progress.nodesDone).toBe(1);
+    expect(progress.nodesTotal).toBe(2);
+    expect(progress.step).toBe(3);
+    expect(progress.steps).toBe(4);
+    expect(progress.currentNode).toBe("five");
+    expect(progress.currentNodeClass).toBe("six");
+  });
+
+  it("returns a preview with exactly its four keys and a plain Uint8Array copy", () => {
+    const event = eventFromRaw(
+      {
+        event: "preview",
+        data: {
+          node_id: "9",
+          content_type: "image/png",
+          data_base64: Buffer.from([10, 20, 30]).toString("base64"),
+        },
+      },
+      bindOutput,
+    );
+    expect(event).toStrictEqual({
+      kind: "preview",
+      nodeId: "9",
+      contentType: "image/png",
+      data: new Uint8Array([10, 20, 30]),
+    });
+    if (event?.kind === "preview") {
+      expect(Buffer.isBuffer(event.data)).toBe(false);
+      expect(event.data.constructor).toBe(Uint8Array);
+      expect(event.data.byteOffset).toBe(0);
+      expect(event.data.buffer.byteLength).toBe(3);
+    }
+  });
+
+  it("yields an empty payload for an empty base64 string", () => {
+    const event = eventFromRaw({ event: "preview", data: { data_base64: "" } }, bindOutput);
+    expect(event).toMatchObject({ kind: "preview", data: new Uint8Array(0) });
+  });
+
+  it("defaults each preview field independently of the others", () => {
+    const onlyNode = eventFromRaw({ event: "preview", data: { node_id: "4" } }, bindOutput);
+    expect(onlyNode).toStrictEqual({
+      kind: "preview",
+      nodeId: "4",
+      contentType: "application/octet-stream",
+      data: new Uint8Array(0),
+    });
+    const onlyType = eventFromRaw(
+      { event: "preview", data: { content_type: "image/webp" } },
+      bindOutput,
+    );
+    expect(onlyType).toStrictEqual({
+      kind: "preview",
+      nodeId: "",
+      contentType: "image/webp",
+      data: new Uint8Array(0),
+    });
+    const onlyData = eventFromRaw(
+      { event: "preview", data: { data_base64: Buffer.from("z").toString("base64") } },
+      bindOutput,
+    );
+    expect(onlyData).toStrictEqual({
+      kind: "preview",
+      nodeId: "",
+      contentType: "application/octet-stream",
+      data: new Uint8Array([0x7a]),
+    });
+  });
+
+  it("lifts a status frame with exactly its three keys", () => {
+    const event = eventFromRaw(
+      { event: "status", data: { status: "succeeded", queue_position: undefined, error: "x" } },
+      bindOutput,
+    );
+    expect(event).toStrictEqual({ kind: "statusChange", status: "succeeded", queuePosition: null });
+  });
+
+  it("defaults status and queue position independently", () => {
+    expect(
+      eventFromRaw({ event: "status", data: { queue_position: 5 } }, bindOutput),
+    ).toStrictEqual({ kind: "statusChange", status: "", queuePosition: 5 });
+    expect(eventFromRaw({ event: "status", data: { status: "queued" } }, bindOutput)).toStrictEqual(
+      { kind: "statusChange", status: "queued", queuePosition: null },
+    );
+  });
+
+  it("defaults log level and message independently, keeping empty strings", () => {
+    expect(eventFromRaw({ event: "log", data: { message: "hi" } }, bindOutput)).toStrictEqual({
+      kind: "log",
+      level: "info",
+      message: "hi",
+    });
+    expect(eventFromRaw({ event: "log", data: { level: "error" } }, bindOutput)).toStrictEqual({
+      kind: "log",
+      level: "error",
+      message: "",
+    });
+    expect(
+      eventFromRaw({ event: "log", data: { level: "", message: "" } }, bindOutput),
+    ).toStrictEqual({ kind: "log", level: "", message: "" });
+  });
+
+  it("matches event names exactly: wrong case or empty names are skipped", () => {
+    for (const name of ["Progress", "PREVIEW", "Status", "LOG", "outputs", ""]) {
+      expect(eventFromRaw({ event: name, data: {} }, bindOutput)).toBeNull();
+    }
+  });
+});
