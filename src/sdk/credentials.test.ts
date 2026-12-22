@@ -4,6 +4,7 @@ import util from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { withRouterStub } from "../../test/support/router-stub-server.js";
+import { requireCredentials } from "./credentials.js";
 import {
   Comfy,
   comfy,
@@ -258,5 +259,123 @@ describe("comfy.config({ baseUrl })", () => {
     config({ credentials: SECRET });
     config({ baseUrl: "https://router.invalid" });
     expect(resolveCredentials()).toBe(SECRET);
+  });
+
+  it("leaves the base URL alone when the key is absent", () => {
+    config({ baseUrl: "https://router.invalid" });
+    config({});
+    expect(resolveBaseUrl()).toBe("https://router.invalid");
+  });
+
+  it("trims surrounding whitespace from a configured value", () => {
+    config({ baseUrl: "  https://router.invalid/  " });
+    expect(resolveBaseUrl()).toBe("https://router.invalid");
+  });
+
+  it("keeps a path prefix and an explicit port, and accepts plain http", () => {
+    config({ baseUrl: "http://127.0.0.1:8080/prefix" });
+    expect(resolveBaseUrl()).toBe("http://127.0.0.1:8080/prefix");
+  });
+
+  it("rejects a non-string base URL, naming the type", () => {
+    expect(() => config({ baseUrl: 42 as unknown as string })).toThrow(
+      "config({ baseUrl }) must be a string or undefined, got number",
+    );
+    expect(() => config({ baseUrl: { u: 1 } as unknown as string })).toThrow(/got object/);
+  });
+
+  it("quotes the offending value and the label in a rejected base URL", () => {
+    expect(() => config({ baseUrl: "ftp://x.invalid" })).toThrow(
+      /^config\(\{ baseUrl \}\) must be an http\(s\) URL with no query or fragment .*got "ftp:\/\/x\.invalid"$/,
+    );
+  });
+
+  it("rejects a blank base URL rather than treating it as a clear", () => {
+    config({ baseUrl: "https://router.invalid" });
+    expect(() => config({ baseUrl: "   " })).toThrow(TypeError);
+    expect(resolveBaseUrl()).toBe("https://router.invalid");
+  });
+});
+
+describe("base URL from the environment", () => {
+  it("trims the variable and strips a trailing slash", () => {
+    vi.stubEnv(ROUTER_BASE_URL_ENV_VAR, "  https://from-env.invalid/  ");
+    expect(resolveBaseUrl()).toBe("https://from-env.invalid");
+  });
+
+  it("treats a blank variable as unset", () => {
+    vi.stubEnv(ROUTER_BASE_URL_ENV_VAR, "   ");
+    expect(resolveBaseUrl()).toBe(COMFY_ROUTER_BASE_URL);
+    vi.stubEnv(ROUTER_BASE_URL_ENV_VAR, "");
+    expect(resolveBaseUrl()).toBe(COMFY_ROUTER_BASE_URL);
+  });
+
+  it("names the variable, not the config call, when the value is malformed", () => {
+    vi.stubEnv(ROUTER_BASE_URL_ENV_VAR, "https://x.invalid?a=1");
+    expect(() => resolveBaseUrl()).toThrow(
+      /^COMFY_ROUTER_BASE_URL must be an http\(s\) URL.*got "https:\/\/x\.invalid\?a=1"$/,
+    );
+  });
+
+  it("lets a configured value win even when the environment value is malformed", () => {
+    vi.stubEnv(ROUTER_BASE_URL_ENV_VAR, "not-a-url");
+    config({ baseUrl: "https://router.invalid" });
+    expect(resolveBaseUrl()).toBe("https://router.invalid");
+  });
+
+  it("falls back to the default in a runtime with no process", () => {
+    vi.stubGlobal("process", undefined);
+    expect(resolveBaseUrl()).toBe(COMFY_ROUTER_BASE_URL);
+  });
+
+  it("falls back to the default when process carries no env", () => {
+    vi.stubGlobal("process", {});
+    expect(resolveBaseUrl()).toBe(COMFY_ROUTER_BASE_URL);
+  });
+});
+
+describe("requireCredentials", () => {
+  it("returns the configured credential", () => {
+    config({ credentials: SECRET });
+    expect(requireCredentials()).toBe(SECRET);
+  });
+
+  it("returns the environment credential when nothing was configured", () => {
+    vi.stubEnv(CREDENTIALS_ENV_VAR, ENV_SECRET);
+    expect(requireCredentials()).toBe(ENV_SECRET);
+  });
+
+  it("throws MissingCredentials with a stable code when none is available", () => {
+    let err: unknown;
+    try {
+      requireCredentials();
+    } catch (exc) {
+      err = exc;
+    }
+    expect(err).toBeInstanceOf(MissingCredentials);
+    expect(err).toBeInstanceOf(ComfyError);
+    expect((err as MissingCredentials).code).toBe("missing_credentials");
+  });
+
+  it("names both ways to supply a credential in the message", () => {
+    expect(() => requireCredentials()).toThrow(/comfy\.config\(\{ credentials: /);
+    expect(() => requireCredentials()).toThrow(new RegExp(CREDENTIALS_ENV_VAR));
+  });
+
+  it("treats a blank environment variable as missing", () => {
+    vi.stubEnv(CREDENTIALS_ENV_VAR, "   ");
+    expect(() => requireCredentials()).toThrow(MissingCredentials);
+  });
+
+  it("throws in a runtime with no process and nothing configured", () => {
+    vi.stubGlobal("process", undefined);
+    expect(() => requireCredentials()).toThrow(MissingCredentials);
+  });
+
+  it("stops throwing once a credential is configured, and resumes after a clear", () => {
+    config({ credentials: SECRET });
+    expect(() => requireCredentials()).not.toThrow();
+    config({ credentials: undefined });
+    expect(() => requireCredentials()).toThrow(MissingCredentials);
   });
 });
